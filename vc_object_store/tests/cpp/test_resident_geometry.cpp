@@ -39,4 +39,26 @@ int main() {
     query.surfaces.excludeRaw=&excluded;
     CHECK(surfaces.locate(query)->surface==b);
     query.surfaces.only=a.get();CHECK(!surfaces.locate(query));
+    // Verify BoundsIndex::nearest()-backed locate() matches locateAll() + min_element across multi-tile meshes.
+    cv::Mat_<cv::Vec3f> sheet1(20,20), sheet2(20,20);
+    for(int r=0;r<20;++r) for(int c=0;c<20;++c) {
+        sheet1(r,c)={float(c),float(r),0.2f*std::sin(0.3f*c)};
+        sheet2(r,c)={float(c),float(r),3.5f+0.2f*std::cos(0.3f*r)};
+    }
+    auto s1=std::make_shared<vc::object_links::SurfaceGrid>(sheet1,cv::Vec2f(1,1));
+    auto s2=std::make_shared<vc::object_links::SurfaceGrid>(sheet2,cv::Vec2f(1,1));
+    surfaces.rebuild({s1,s2});
+    for(int trial=0;trial<100;++trial) {
+        const cv::Vec3f pt{float(rng()%22)-1.f,float(rng()%22)-1.f,float(int(rng()%10)-2)*0.7f};
+        for(float tol : {1.0f, 5.0f, 25.0f}) {
+            const vc::object_links::SurfaceIndex::PointQuery q{pt,tol,{}};
+            const auto fast=surfaces.locate(q);
+            const auto all=surfaces.locateAll(q);
+            CHECK(fast.has_value()==!all.empty());
+            if(fast) {
+                const auto ref=*std::min_element(all.begin(),all.end(),[](const auto& x,const auto& y){return x.distance<y.distance;});
+                CHECK(fast->surface==ref.surface && fast->cell==ref.cell && fast->distance==ref.distance);
+            }
+        }
+    }
 }

@@ -3,6 +3,7 @@
 #include "ViewerOverlayControllerBase.hpp"
 
 #include <QImage>
+#include <QPixmap>
 #include <QString>
 
 #include <filesystem>
@@ -73,6 +74,7 @@ private:
     struct LoadedImage {
         QImage baseImage;
         QImage image;
+        mutable QPixmap pixmap;
         cv::Mat_<uint8_t> scalar;
         bool singleChannel{false};
     };

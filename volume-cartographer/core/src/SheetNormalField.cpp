@@ -15,9 +15,10 @@ namespace
 constexpr int kWidth = vcr::sheet_normal::width; // 109 voxel patch
 constexpr int kHalf = 54;                         // patch start = lattice point - 54
 constexpr std::size_t kPatchCacheBytes = 512ULL * 1024 * 1024;
-// CpuPatch owns six gradient arrays, each with `count` floats.
+// CpuPatch owns six float gradient arrays and one double inverse-magnitude array.
 constexpr std::size_t kPatchBytes = sizeof(vcr::sheet_normal::CpuPatch) +
-                                    6ULL * vcr::sheet_normal::count * sizeof(float);
+                                    6ULL * vcr::sheet_normal::count * sizeof(float) +
+                                    vcr::sheet_normal::count * sizeof(double);
 constexpr std::size_t kPatchCacheCapacity = kPatchCacheBytes / kPatchBytes;
 static_assert(kPatchCacheCapacity > 0, "The normal cache must hold at least one patch");
 
@@ -56,11 +57,12 @@ std::optional<cv::Vec3f> SheetNormalField::normalAt(const cv::Vec3f& world, bool
     if (!patch) {
         // The 109 voxel cube around the lattice point, ZYX with x fastest; outside
         // the volume, and where no chunk is stored, it reads as the fill value.
-        std::vector<uint8_t> image(static_cast<size_t>(kWidth) * kWidth * kWidth);
+        // Reuse thread-local staging buffers to avoid ~10.5 MiB alloc/free per lattice miss.
+        thread_local std::vector<uint8_t> image(static_cast<size_t>(kWidth) * kWidth * kWidth);
+        thread_local vcr::sheet_normal::CpuWorkspace workspace;
         const vcr::Index start{lattice[2] - kHalf, lattice[1] - kHalf, lattice[0] - kHalf};
         _volume->read_many({start}, {{kWidth, kWidth, kWidth}}, {image.data()});
         auto prepared = std::make_shared<vcr::sheet_normal::CpuPatch>();
-        vcr::sheet_normal::CpuWorkspace workspace;
         workspace.prepare(image.data(), *prepared);
         patch = std::move(prepared);
         if (continuous) {

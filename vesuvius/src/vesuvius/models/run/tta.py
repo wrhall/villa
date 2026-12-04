@@ -105,6 +105,53 @@ def infer_with_tta_batched_2d(model, inputs: torch.Tensor,
     return outputs.mean(dim=0)
 
 
+def _accumulate_tta_views(
+    model,
+    inputs: torch.Tensor,
+    transforms,
+    *,
+    is_multi_task: bool = False,
+    concat_multi_task_outputs=None,
+) -> torch.Tensor:
+    """Run TTA views sequentially and accumulate into a single running buffer.
+
+    Keeping only the running accumulator and the active view output alive avoids
+    holding all raw outputs, all un-transformed copies, and a stacked tensor
+    simultaneously (cutting peak output-buffer memory by 12x for 3D mirroring).
+    """
+    n_views = len(transforms)
+    inv_n = 1.0 / n_views
+    acc = None
+
+    for fwd_fn, inv_fn in transforms:
+        x = inputs if fwd_fn is None else fwd_fn(inputs)
+        out = _concat_if_multi_task(model(x), is_multi_task, concat_multi_task_outputs)
+        del x
+        if inv_fn is not None:
+            out = inv_fn(out)
+
+        if acc is None:
+            if out.dtype == torch.float16:
+                acc = out.mul(inv_n)
+            else:
+                acc = out.clone()
+        elif torch.is_grad_enabled() and (acc.requires_grad or out.requires_grad):
+            acc = acc + (out * inv_n if acc.dtype == torch.float16 else out)
+        else:
+            if acc.dtype == torch.float16:
+                acc.add_(out, alpha=inv_n)
+            else:
+                acc.add_(out)
+        del out
+
+    if acc.dtype != torch.float16:
+        if torch.is_grad_enabled() and acc.requires_grad:
+            acc = acc / n_views
+        else:
+            acc.div_(n_views)
+    return acc
+
+
 def infer_with_tta_sequential(model,
                                inputs: torch.Tensor,
                                tta_type: str = 'mirroring',
@@ -112,94 +159,45 @@ def infer_with_tta_sequential(model,
                                is_multi_task: bool = False,
                                concat_multi_task_outputs=None) -> torch.Tensor:
     """
-    Sequential TTA - original implementation with 8 separate model calls.
-    Used as fallback when batched TTA runs out of memory.
+    Sequential TTA with streaming in-place accumulation across augmentations.
+    Used as fallback when batched TTA runs out of memory (and for non-CUDA / rotation TTA).
     """
-    # Determine number of spatial dims
-    ndim = inputs.ndim
-    spatial_dims = ndim - 2
+    spatial_dims = inputs.ndim - 2
 
     if tta_type == 'mirroring':
-        if spatial_dims == 3:
-            m0 = model(inputs)
-            m1 = model(torch.flip(inputs, dims=[-1]))
-            m2 = model(torch.flip(inputs, dims=[-2]))
-            m3 = model(torch.flip(inputs, dims=[-3]))
-            m4 = model(torch.flip(inputs, dims=[-1, -2]))
-            m5 = model(torch.flip(inputs, dims=[-1, -3]))
-            m6 = model(torch.flip(inputs, dims=[-2, -3]))
-            m7 = model(torch.flip(inputs, dims=[-1, -2, -3]))
-
-            m0 = _concat_if_multi_task(m0, is_multi_task, concat_multi_task_outputs)
-            m1 = _concat_if_multi_task(m1, is_multi_task, concat_multi_task_outputs)
-            m2 = _concat_if_multi_task(m2, is_multi_task, concat_multi_task_outputs)
-            m3 = _concat_if_multi_task(m3, is_multi_task, concat_multi_task_outputs)
-            m4 = _concat_if_multi_task(m4, is_multi_task, concat_multi_task_outputs)
-            m5 = _concat_if_multi_task(m5, is_multi_task, concat_multi_task_outputs)
-            m6 = _concat_if_multi_task(m6, is_multi_task, concat_multi_task_outputs)
-            m7 = _concat_if_multi_task(m7, is_multi_task, concat_multi_task_outputs)
-
-            outputs = [
-                m0,
-                torch.flip(m1, dims=[-1]),
-                torch.flip(m2, dims=[-2]),
-                torch.flip(m3, dims=[-3]),
-                torch.flip(m4, dims=[-1, -2]),
-                torch.flip(m5, dims=[-1, -3]),
-                torch.flip(m6, dims=[-2, -3]),
-                torch.flip(m7, dims=[-1, -2, -3])
-            ]
-            return torch.mean(torch.stack(outputs, dim=0), dim=0)
-        else:  # 2D flips over H and W
-            m0 = model(inputs)
-            m1 = model(torch.flip(inputs, dims=[-1]))
-            m2 = model(torch.flip(inputs, dims=[-2]))
-            m3 = model(torch.flip(inputs, dims=[-2, -1]))
-
-            m0 = _concat_if_multi_task(m0, is_multi_task, concat_multi_task_outputs)
-            m1 = _concat_if_multi_task(m1, is_multi_task, concat_multi_task_outputs)
-            m2 = _concat_if_multi_task(m2, is_multi_task, concat_multi_task_outputs)
-            m3 = _concat_if_multi_task(m3, is_multi_task, concat_multi_task_outputs)
-
-            outputs = [
-                m0,
-                torch.flip(m1, dims=[-1]),
-                torch.flip(m2, dims=[-2]),
-                torch.flip(m3, dims=[-2, -1])
-            ]
-            return torch.mean(torch.stack(outputs, dim=0), dim=0)
-
+        flip_axes = (
+            (None, (-1,), (-2,), (-3,), (-1, -2), (-1, -3), (-2, -3), (-1, -2, -3))
+            if spatial_dims == 3
+            else (None, (-1,), (-2,), (-2, -1))
+        )
+        transforms = [
+            (None, None) if dims is None else (
+                (lambda t, d=dims: torch.flip(t, dims=d)),
+                (lambda t, d=dims: torch.flip(t, dims=d)),
+            )
+            for dims in flip_axes
+        ]
     else:  # rotation
-        if spatial_dims == 3:
-            r0 = model(inputs)
-            x_up = torch.transpose(inputs, -3, -1)
-            r_x_up = model(x_up)
-            z_up = torch.transpose(inputs, -3, -2)
-            r_z_up = model(z_up)
+        swap_axes = (
+            (None, (-3, -1), (-3, -2))
+            if spatial_dims == 3
+            else (None, (-2, -1))
+        )
+        transforms = [
+            (None, None) if axes is None else (
+                (lambda t, a=axes: torch.transpose(t, a[0], a[1])),
+                (lambda t, a=axes: torch.transpose(t, a[0], a[1])),
+            )
+            for axes in swap_axes
+        ]
 
-            r0 = _concat_if_multi_task(r0, is_multi_task, concat_multi_task_outputs)
-            r_x_up = _concat_if_multi_task(r_x_up, is_multi_task, concat_multi_task_outputs)
-            r_z_up = _concat_if_multi_task(r_z_up, is_multi_task, concat_multi_task_outputs)
-
-            outputs = [
-                r0,
-                torch.transpose(r_x_up, -3, -1),
-                torch.transpose(r_z_up, -3, -2)
-            ]
-            return torch.mean(torch.stack(outputs, dim=0), dim=0)
-        else:  # 2D
-            r0 = model(inputs)
-            hw = torch.transpose(inputs, -2, -1)
-            r_hw = model(hw)
-
-            r0 = _concat_if_multi_task(r0, is_multi_task, concat_multi_task_outputs)
-            r_hw = _concat_if_multi_task(r_hw, is_multi_task, concat_multi_task_outputs)
-
-            outputs = [
-                r0,
-                torch.transpose(r_hw, -2, -1)
-            ]
-            return torch.mean(torch.stack(outputs, dim=0), dim=0)
+    return _accumulate_tta_views(
+        model,
+        inputs,
+        transforms,
+        is_multi_task=is_multi_task,
+        concat_multi_task_outputs=concat_multi_task_outputs,
+    )
 
 
 # Global flag to track if batched TTA has failed (to avoid repeated OOM errors)

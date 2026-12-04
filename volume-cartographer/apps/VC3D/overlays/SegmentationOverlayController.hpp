@@ -5,6 +5,7 @@
 #include <QColor>
 #include <QFutureWatcher>
 #include <QImage>
+#include <QPixmap>
 #include <atomic>
 #include <chrono>
 #include <array>
@@ -122,6 +123,7 @@ private:
     // Surface overlap overlay cache
     struct OverlapCache {
         QImage image;                                       // ARGB32 overlap image (grid-sized)
+        mutable QPixmap pixmap;                             // Cached QPixmap to avoid per-tick QPixmap::fromImage
         std::uint64_t overlaysRevision{0};                  // Selected overlay-set revision
         std::uint64_t surfacesVersion{0};                   // CState surface map version
         float threshold{0.0f};                              // Threshold when image was built

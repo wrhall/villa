@@ -8,6 +8,7 @@
 #include <QColor>
 #include <QDebug>
 #include <QElapsedTimer>
+#include <QGuiApplication>
 #include <QTimer>
 #include <QtConcurrent/QtConcurrentRun>
 
@@ -880,8 +881,13 @@ void SegmentationOverlayController::buildSurfaceOverlapOverlay(
     }
 
     QPointF topLeft = gridToScene(0, 0);
+    if (cache.pixmap.isNull() && QGuiApplication::instance() != nullptr) {
+        cache.pixmap = QPixmap::fromImage(cache.image);
+    }
     builder.addImage(cache.image,
+                     cache.pixmap,
                      topLeft,
+                     gridToSceneScale,
                      gridToSceneScale,
                      0.6,
                      kSurfaceOverlapZ);
@@ -908,6 +914,7 @@ void SegmentationOverlayController::handleOverlapComputeFinished()
         return;
     }
     _pendingOverlap.cache.image = std::move(result);
+    _pendingOverlap.cache.pixmap = QPixmap();
     _overlapCaches[_pendingOverlap.viewer] = std::move(_pendingOverlap.cache);
     _pendingOverlap.viewer = nullptr;
 

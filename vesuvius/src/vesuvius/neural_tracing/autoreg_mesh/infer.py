@@ -8,7 +8,11 @@ import torch
 from torch import Tensor
 
 from vesuvius.neural_tracing.autoreg_mesh.dataset import autoreg_mesh_collate
-from vesuvius.neural_tracing.autoreg_mesh.model import build_pseudo_inference_batch
+from vesuvius.neural_tracing.autoreg_mesh.model import (
+    GENERATED_TOKEN_TYPE,
+    START_TOKEN_TYPE,
+    build_pseudo_inference_batch,
+)
 from vesuvius.neural_tracing.autoreg_mesh.serialization import (
     IGNORE_INDEX,
     deserialize_continuation_grid,
@@ -76,6 +80,7 @@ def infer_autoreg_mesh(
     greedy: bool = True,
     save_path: str | Path | None = None,
     uuid: str | None = None,
+    use_kv_cache: bool = True,
 ) -> dict:
     was_training = bool(model.training)
     model.eval()
@@ -116,37 +121,75 @@ def infer_autoreg_mesh(
         generated_bin_center_xyz: list[np.ndarray] = []
         stop_probabilities: list[float] = []
 
-        for step_idx in range(max_steps):
-            current_len = step_idx + 1
-            target_strip_coords = all_target_strip_coords[:current_len].unsqueeze(0)
-            target_coarse_ids = torch.full((1, current_len), IGNORE_INDEX, dtype=torch.long, device=device)
-            target_offset_bins = torch.full((1, current_len, 3), IGNORE_INDEX, dtype=torch.long, device=device)
-            target_xyz = torch.zeros((1, current_len, 3), dtype=torch.float32, device=device)
-            if generated_coarse:
-                history_len = len(generated_coarse)
-                target_coarse_ids[0, :history_len] = torch.tensor(generated_coarse, dtype=torch.long, device=device)
-                target_offset_bins[0, :history_len] = torch.tensor(generated_offsets, dtype=torch.long, device=device)
-                target_xyz[0, :history_len] = torch.tensor(np.asarray(generated_xyz), dtype=torch.float32, device=device)
-
-            pseudo_batch = build_pseudo_inference_batch(
+        kv_cache = None
+        if use_kv_cache and callable(getattr(model, "init_kv_cache", None)) and callable(getattr(model, "decode_step", None)):
+            kv_cache = model.init_kv_cache(
                 prompt_tokens=prompt_tokens,
-                prompt_anchor_xyz=prompt_anchor_xyz,
                 direction_id=direction_id,
-                target_coarse_ids=target_coarse_ids,
-                target_offset_bins=target_offset_bins,
-                target_xyz=target_xyz,
-                target_strip_coords=target_strip_coords,
-            )
-            outputs = model.forward_from_encoded(
-                pseudo_batch,
                 memory_tokens=memory_tokens,
                 memory_patch_centers=encoded["memory_patch_centers"],
+                max_steps=max_steps,
             )
+
+        for step_idx in range(max_steps):
+            if kv_cache is not None:
+                step_strip_coords = all_target_strip_coords[step_idx : step_idx + 1].unsqueeze(0)
+                if step_idx == 0:
+                    step_coarse_ids = torch.full((1, 1), IGNORE_INDEX, dtype=torch.long, device=device)
+                    step_offset_bins = torch.full((1, 1, 3), IGNORE_INDEX, dtype=torch.long, device=device)
+                    step_xyz = prompt_anchor_xyz.unsqueeze(1)
+                    step_token_type = torch.full((1, 1), START_TOKEN_TYPE, dtype=torch.long, device=device)
+                    step_geom_valid = torch.ones((1, 1), dtype=torch.bool, device=device)
+                else:
+                    prev_coarse = generated_coarse[-1]
+                    step_coarse_ids = torch.tensor([[prev_coarse]], dtype=torch.long, device=device)
+                    step_offset_bins = torch.tensor([[generated_offsets[-1]]], dtype=torch.long, device=device)
+                    step_xyz = torch.as_tensor(generated_xyz[-1], dtype=torch.float32, device=device).view(1, 1, 3)
+                    step_token_type = torch.full((1, 1), GENERATED_TOKEN_TYPE, dtype=torch.long, device=device)
+                    step_geom_valid = torch.tensor([[prev_coarse >= 0]], dtype=torch.bool, device=device)
+                outputs = model.decode_step(
+                    coarse_ids=step_coarse_ids,
+                    offset_bins=step_offset_bins,
+                    xyz=step_xyz,
+                    strip_coords=step_strip_coords,
+                    direction_id=direction_id,
+                    token_type=step_token_type,
+                    geometry_valid_mask=step_geom_valid,
+                    kv_cache=kv_cache,
+                )
+                out_idx = 0
+            else:
+                current_len = step_idx + 1
+                target_strip_coords = all_target_strip_coords[:current_len].unsqueeze(0)
+                target_coarse_ids = torch.full((1, current_len), IGNORE_INDEX, dtype=torch.long, device=device)
+                target_offset_bins = torch.full((1, current_len, 3), IGNORE_INDEX, dtype=torch.long, device=device)
+                target_xyz = torch.zeros((1, current_len, 3), dtype=torch.float32, device=device)
+                if generated_coarse:
+                    history_len = len(generated_coarse)
+                    target_coarse_ids[0, :history_len] = torch.tensor(generated_coarse, dtype=torch.long, device=device)
+                    target_offset_bins[0, :history_len] = torch.tensor(generated_offsets, dtype=torch.long, device=device)
+                    target_xyz[0, :history_len] = torch.tensor(np.asarray(generated_xyz), dtype=torch.float32, device=device)
+
+                pseudo_batch = build_pseudo_inference_batch(
+                    prompt_tokens=prompt_tokens,
+                    prompt_anchor_xyz=prompt_anchor_xyz,
+                    direction_id=direction_id,
+                    target_coarse_ids=target_coarse_ids,
+                    target_offset_bins=target_offset_bins,
+                    target_xyz=target_xyz,
+                    target_strip_coords=target_strip_coords,
+                )
+                outputs = model.forward_from_encoded(
+                    pseudo_batch,
+                    memory_tokens=memory_tokens,
+                    memory_patch_centers=encoded["memory_patch_centers"],
+                )
+                out_idx = current_len - 1
 
             if str(outputs.get("coarse_prediction_mode", getattr(model, "coarse_prediction_mode", "joint_pointer"))) == "axis_factorized":
                 coarse_axis_ids = {}
                 for axis_name in ("z", "y", "x"):
-                    axis_logits = outputs["coarse_axis_logits"][axis_name][0, current_len - 1]
+                    axis_logits = outputs["coarse_axis_logits"][axis_name][0, out_idx]
                     coarse_axis_ids[axis_name] = int(_sample_from_logits(axis_logits, greedy=greedy).item())
                 coarse_id = int(
                     model._flatten_coarse_axis_ids(
@@ -156,26 +199,26 @@ def infer_autoreg_mesh(
                     ).item()
                 )
             else:
-                coarse_logits = outputs["coarse_logits"][0, current_len - 1]
+                coarse_logits = outputs["coarse_logits"][0, out_idx]
                 coarse_id = int(_sample_from_logits(coarse_logits, greedy=greedy).item())
                 coarse_axis_ids = {
-                    "z": int(outputs["pred_coarse_axis_ids"]["z"][0, current_len - 1].item()),
-                    "y": int(outputs["pred_coarse_axis_ids"]["y"][0, current_len - 1].item()),
-                    "x": int(outputs["pred_coarse_axis_ids"]["x"][0, current_len - 1].item()),
+                    "z": int(outputs["pred_coarse_axis_ids"]["z"][0, out_idx].item()),
+                    "y": int(outputs["pred_coarse_axis_ids"]["y"][0, out_idx].item()),
+                    "x": int(outputs["pred_coarse_axis_ids"]["x"][0, out_idx].item()),
                 }
             offset_bins = []
             for axis, bins in enumerate(model.offset_num_bins):
-                axis_logits = outputs["offset_logits"][0, current_len - 1, axis, :bins]
+                axis_logits = outputs["offset_logits"][0, out_idx, axis, :bins]
                 offset_bins.append(int(_sample_from_logits(axis_logits, greedy=greedy).item()))
             offset_tensor = torch.tensor(offset_bins, dtype=torch.long, device=device).view(1, 1, 3)
             coarse_tensor = torch.tensor([[coarse_id]], dtype=torch.long, device=device)
             bin_center_xyz = model.decode_local_xyz(coarse_tensor, offset_tensor)[0, 0].detach().cpu().numpy()
             refine_residual = outputs.get("pred_refine_residual")
             if refine_residual is not None:
-                sampled_xyz = bin_center_xyz + refine_residual[0, current_len - 1].detach().cpu().numpy()
+                sampled_xyz = bin_center_xyz + refine_residual[0, out_idx].detach().cpu().numpy()
             else:
                 sampled_xyz = bin_center_xyz
-            stop_prob = float(torch.sigmoid(outputs["stop_logits"][0, current_len - 1]).item())
+            stop_prob = float(torch.sigmoid(outputs["stop_logits"][0, out_idx]).item())
 
             generated_coarse.append(coarse_id)
             for axis_name in ("z", "y", "x"):

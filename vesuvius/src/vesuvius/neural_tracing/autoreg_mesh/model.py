@@ -42,6 +42,11 @@ def _batched_rope_from_coords(rope: MixedRopePositionEmbedding, coords: Tensor) 
     if coords.ndim != 3 or coords.shape[-1] != 3:
         raise ValueError(f"coords must have shape [B, T, 3], got {tuple(coords.shape)}")
     rope_dtype = rope.periods.dtype
+    if isinstance(rope, MixedRopePositionEmbedding):
+        coords_cast = coords.to(dtype=rope_dtype)
+        angles = 2.0 * math.pi * torch.einsum("btd,hpd->bhtp", coords_cast, rope.mix_frequencies)
+        angles = torch.cat((angles, angles), dim=-1)
+        return torch.sin(angles), torch.cos(angles)
     rope_values = [rope.get_embed_from_coords(sample_coords.to(dtype=rope_dtype)) for sample_coords in coords]
     sin = torch.stack([item[0] for item in rope_values], dim=0)
     cos = torch.stack([item[1] for item in rope_values], dim=0)
@@ -97,16 +102,31 @@ class RotarySelfAttention(nn.Module):
         self.proj = nn.Linear(dim, dim, bias=True)
         self.dropout = float(dropout)
 
-    def forward(self, x: Tensor, coords: Tensor, attn_mask: Tensor | None = None) -> Tensor:
+    def forward(
+        self,
+        x: Tensor,
+        coords: Tensor,
+        attn_mask: Tensor | None = None,
+        *,
+        rope_sin_cos: tuple[Tensor, Tensor] | None = None,
+        kv_cache: dict[str, Any] | None = None,
+    ) -> Tensor:
         batch_size, seq_len, dim = x.shape
         qkv = self.qkv(x).reshape(batch_size, seq_len, 3, self.num_heads, self.head_dim)
         qkv = qkv.permute(2, 0, 3, 1, 4)
         q, k, v = qkv.unbind(0)
 
-        sin, cos = _batched_rope_from_coords(self.rope, coords)
+        sin, cos = _batched_rope_from_coords(self.rope, coords) if rope_sin_cos is None else rope_sin_cos
         q = apply_rotary_embedding(q, (sin, cos)).type_as(v)
         k = apply_rotary_embedding(k, (sin, cos)).type_as(v)
-        q = q * self.scale
+        if kv_cache is not None:
+            pos = int(kv_cache["len"])
+            end = pos + seq_len
+            kv_cache["k"][:, :, pos:end, :] = k
+            kv_cache["v"][:, :, pos:end, :] = v
+            k = kv_cache["k"][:, :, :end, :]
+            v = kv_cache["v"][:, :, :end, :]
+        # F.scaled_dot_product_attention applies 1 / sqrt(head_dim) scaling internally.
         out = F.scaled_dot_product_attention(
             q,
             k,
@@ -143,19 +163,57 @@ class CrossAttention(nn.Module):
         self.out_proj = nn.Linear(dim, dim, bias=True)
         self.dropout = float(dropout)
 
-    def forward(self, x: Tensor, memory: Tensor, *, query_coords: Tensor | None = None, memory_coords: Tensor | None = None) -> Tensor:
-        batch_size, seq_len, dim = x.shape
-        memory_len = int(memory.shape[1])
-        q = self.q_proj(x).reshape(batch_size, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+    def precompute_memory_kv(
+        self,
+        memory: Tensor,
+        *,
+        memory_coords: Tensor | None = None,
+        memory_rope_sin_cos: tuple[Tensor, Tensor] | None = None,
+    ) -> tuple[Tensor, Tensor]:
+        batch_size, memory_len, _ = memory.shape
         k = self.k_proj(memory).reshape(batch_size, memory_len, self.num_heads, self.head_dim).transpose(1, 2)
         v = self.v_proj(memory).reshape(batch_size, memory_len, self.num_heads, self.head_dim).transpose(1, 2)
         if self.use_rope:
-            if query_coords is None or memory_coords is None:
-                raise ValueError("query_coords and memory_coords are required when cross-attention RoPE is enabled")
-            (q_sin, q_cos), (k_sin, k_cos) = _batched_shared_rope_from_coords(self.rope, query_coords, memory_coords)
-            q = apply_rotary_embedding(q, (q_sin, q_cos)).type_as(v)
-            k = apply_rotary_embedding(k, (k_sin, k_cos)).type_as(v)
-        q = q * self.scale
+            if memory_rope_sin_cos is None:
+                if memory_coords is None:
+                    raise ValueError("memory_coords is required when cross-attention RoPE is enabled")
+                memory_rope_sin_cos = _batched_rope_from_coords(self.rope, memory_coords)
+            k = apply_rotary_embedding(k, memory_rope_sin_cos).type_as(v)
+        return k, v
+
+    def forward(
+        self,
+        x: Tensor,
+        memory: Tensor | None = None,
+        *,
+        query_coords: Tensor | None = None,
+        memory_coords: Tensor | None = None,
+        query_rope_sin_cos: tuple[Tensor, Tensor] | None = None,
+        cached_kv: tuple[Tensor, Tensor] | None = None,
+    ) -> Tensor:
+        batch_size, seq_len, dim = x.shape
+        q = self.q_proj(x).reshape(batch_size, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+        if cached_kv is not None:
+            k, v = cached_kv
+            if self.use_rope:
+                if query_rope_sin_cos is None:
+                    if query_coords is None:
+                        raise ValueError("query_coords is required when cross-attention RoPE is enabled")
+                    query_rope_sin_cos = _batched_rope_from_coords(self.rope, query_coords)
+                q = apply_rotary_embedding(q, query_rope_sin_cos).type_as(v)
+        else:
+            if memory is None:
+                raise ValueError("memory must be provided when cached_kv is None")
+            memory_len = int(memory.shape[1])
+            k = self.k_proj(memory).reshape(batch_size, memory_len, self.num_heads, self.head_dim).transpose(1, 2)
+            v = self.v_proj(memory).reshape(batch_size, memory_len, self.num_heads, self.head_dim).transpose(1, 2)
+            if self.use_rope:
+                if query_coords is None or memory_coords is None:
+                    raise ValueError("query_coords and memory_coords are required when cross-attention RoPE is enabled")
+                (q_sin, q_cos), (k_sin, k_cos) = _batched_shared_rope_from_coords(self.rope, query_coords, memory_coords)
+                q = apply_rotary_embedding(q, (q_sin, q_cos)).type_as(v)
+                k = apply_rotary_embedding(k, (k_sin, k_cos)).type_as(v)
+        # F.scaled_dot_product_attention applies 1 / sqrt(head_dim) scaling internally.
         out = F.scaled_dot_product_attention(
             q,
             k,
@@ -207,10 +265,34 @@ class DecoderBlock(nn.Module):
         self.norm3 = nn.LayerNorm(dim)
         self.ffn = FeedForward(dim, mlp_ratio=mlp_ratio, dropout=dropout)
 
-    def forward(self, x: Tensor, coords: Tensor, attn_mask: Tensor, memory: Tensor, memory_coords: Tensor) -> Tensor:
-        x = x + self.self_attn(self.norm1(x), coords=coords, attn_mask=attn_mask)
+    def forward(
+        self,
+        x: Tensor,
+        coords: Tensor,
+        attn_mask: Tensor | None,
+        memory: Tensor | None,
+        memory_coords: Tensor | None,
+        *,
+        self_rope_sin_cos: tuple[Tensor, Tensor] | None = None,
+        self_kv_cache: dict[str, Any] | None = None,
+        cross_kv_cache: tuple[Tensor, Tensor] | None = None,
+    ) -> Tensor:
+        x = x + self.self_attn(
+            self.norm1(x),
+            coords=coords,
+            attn_mask=attn_mask,
+            rope_sin_cos=self_rope_sin_cos,
+            kv_cache=self_kv_cache,
+        )
         if self.cross_attn is not None:
-            x = x + self.cross_attn(self.norm2(x), memory=memory, query_coords=coords, memory_coords=memory_coords)
+            x = x + self.cross_attn(
+                self.norm2(x),
+                memory=memory,
+                query_coords=coords,
+                memory_coords=memory_coords,
+                query_rope_sin_cos=self_rope_sin_cos if cross_kv_cache is not None else None,
+                cached_kv=cross_kv_cache,
+            )
         x = x + self.ffn(self.norm3(x))
         return x
 
@@ -473,10 +555,30 @@ class AutoregMeshModel(nn.Module):
         x_memory = memory_5d.mean(dim=(1, 2))
         return z_memory, y_memory, x_memory
 
-    def _compute_coarse_outputs(self, hidden: Tensor, memory_tokens: Tensor) -> dict[str, Any]:
+    def _precompute_pointer_keys(self, memory_tokens: Tensor) -> dict[str, Tensor]:
+        if self.coarse_prediction_mode == "joint_pointer":
+            return {"pointer_k": F.normalize(self.pointer_key(memory_tokens), dim=-1)}
+        z_memory, y_memory, x_memory = self._factorized_axis_memory(memory_tokens)
+        return {
+            "z_key": F.normalize(self.pointer_key_z(z_memory), dim=-1),
+            "y_key": F.normalize(self.pointer_key_y(y_memory), dim=-1),
+            "x_key": F.normalize(self.pointer_key_x(x_memory), dim=-1),
+        }
+
+    def _compute_coarse_outputs(
+        self,
+        hidden: Tensor,
+        memory_tokens: Tensor | None,
+        *,
+        cached_pointer_keys: dict[str, Tensor] | None = None,
+    ) -> dict[str, Any]:
         if self.coarse_prediction_mode == "joint_pointer":
             pointer_q = F.normalize(self.pointer_query(hidden), dim=-1)
-            pointer_k = F.normalize(self.pointer_key(memory_tokens), dim=-1)
+            pointer_k = (
+                cached_pointer_keys["pointer_k"]
+                if cached_pointer_keys is not None
+                else F.normalize(self.pointer_key(memory_tokens), dim=-1)
+            )
             coarse_logits = torch.einsum("btd,bnd->btn", pointer_q, pointer_k) / self.pointer_temperature
             pred_coarse_ids = coarse_logits.argmax(dim=-1)
             z_ids, y_ids, x_ids = self._unflatten_coarse_ids(pred_coarse_ids)
@@ -487,13 +589,18 @@ class AutoregMeshModel(nn.Module):
                 "pred_coarse_axis_ids": {"z": z_ids, "y": y_ids, "x": x_ids},
             }
 
-        z_memory, y_memory, x_memory = self._factorized_axis_memory(memory_tokens)
+        if cached_pointer_keys is not None:
+            z_key = cached_pointer_keys["z_key"]
+            y_key = cached_pointer_keys["y_key"]
+            x_key = cached_pointer_keys["x_key"]
+        else:
+            z_memory, y_memory, x_memory = self._factorized_axis_memory(memory_tokens)
+            z_key = F.normalize(self.pointer_key_z(z_memory), dim=-1)
+            y_key = F.normalize(self.pointer_key_y(y_memory), dim=-1)
+            x_key = F.normalize(self.pointer_key_x(x_memory), dim=-1)
         z_query = F.normalize(self.pointer_query_z(hidden), dim=-1)
         y_query = F.normalize(self.pointer_query_y(hidden), dim=-1)
         x_query = F.normalize(self.pointer_query_x(hidden), dim=-1)
-        z_key = F.normalize(self.pointer_key_z(z_memory), dim=-1)
-        y_key = F.normalize(self.pointer_key_y(y_memory), dim=-1)
-        x_key = F.normalize(self.pointer_key_x(x_memory), dim=-1)
         z_logits = torch.einsum("btd,bzd->btz", z_query, z_key) / self.pointer_temperature
         y_logits = torch.einsum("btd,byd->bty", y_query, y_key) / self.pointer_temperature
         x_logits = torch.einsum("btd,bxd->btx", x_query, x_key) / self.pointer_temperature
@@ -757,16 +864,37 @@ class AutoregMeshModel(nn.Module):
         seq_coords = torch.cat([prompt_coords, generation_coords], dim=1)
         seq_mask = torch.cat([prompt["mask"], generation_inputs["sequence_mask"]], dim=1)
         attn_mask = self._build_attention_mask(seq_mask, dtype=seq_embeddings.dtype)
+        self_rope = _batched_rope_from_coords(self.rope, seq_coords)
 
         x = seq_embeddings
         for block in self.blocks:
-            x = block(x, coords=seq_coords, attn_mask=attn_mask, memory=memory_tokens, memory_coords=memory_patch_centers)
+            x = block(
+                x,
+                coords=seq_coords,
+                attn_mask=attn_mask,
+                memory=memory_tokens,
+                memory_coords=memory_patch_centers,
+                self_rope_sin_cos=self_rope,
+            )
             x = x * seq_mask.unsqueeze(-1).to(dtype=x.dtype)
         x = self.final_norm(x)
 
         prompt_len = int(prompt["mask"].shape[1])
         hidden = x[:, prompt_len:, :]
-        coarse_outputs = self._compute_coarse_outputs(hidden, memory_tokens)
+        return self._decode_heads_from_hidden(hidden, memory_tokens=memory_tokens)
+
+    def _decode_heads_from_hidden(
+        self,
+        hidden: Tensor,
+        *,
+        memory_tokens: Tensor,
+        cached_pointer_keys: dict[str, Tensor] | None = None,
+    ) -> dict[str, Tensor]:
+        coarse_outputs = self._compute_coarse_outputs(
+            hidden,
+            memory_tokens,
+            cached_pointer_keys=cached_pointer_keys,
+        )
 
         max_bins = max(self.offset_num_bins)
         offset_logits = self.offset_head(hidden).reshape(hidden.shape[0], hidden.shape[1], 3, max_bins)
@@ -801,6 +929,165 @@ class AutoregMeshModel(nn.Module):
             "coarse_grid_shape": self.coarse_grid_shape,
             "coarse_prediction_mode": self.coarse_prediction_mode,
         }
+
+    @torch.no_grad()
+    def init_kv_cache(
+        self,
+        *,
+        prompt_tokens: dict[str, Tensor],
+        direction_id: Tensor,
+        memory_tokens: Tensor,
+        memory_patch_centers: Tensor,
+        max_steps: int,
+    ) -> dict[str, Any]:
+        """Precompute cross-attention K/V, pointer keys, and prefill prompt self-attention K/V."""
+        batch_size = int(memory_tokens.shape[0])
+        prompt_mask = prompt_tokens["mask"]
+        prompt_len = int(prompt_mask.shape[1])
+        total_capacity = prompt_len + int(max_steps)
+        device = memory_tokens.device
+        dtype = memory_tokens.dtype
+
+        # Precompute cross-attention K/V (with RoPE) once for all conditioning memory tokens.
+        memory_rope = (
+            _batched_rope_from_coords(self.rope, memory_patch_centers)
+            if any(block.cross_attn is not None and block.cross_attn.use_rope for block in self.blocks)
+            else None
+        )
+        cross_kv: list[tuple[Tensor, Tensor] | None] = []
+        self_kv: list[dict[str, Any]] = []
+        for block in self.blocks:
+            if block.cross_attn is not None:
+                cross_kv.append(
+                    block.cross_attn.precompute_memory_kv(
+                        memory_tokens,
+                        memory_coords=memory_patch_centers,
+                        memory_rope_sin_cos=memory_rope,
+                    )
+                )
+            else:
+                cross_kv.append(None)
+            self_kv.append(
+                {
+                    "k": torch.empty(
+                        (batch_size, self.decoder_num_heads, total_capacity, self.head_dim),
+                        device=device,
+                        dtype=dtype,
+                    ),
+                    "v": torch.empty(
+                        (batch_size, self.decoder_num_heads, total_capacity, self.head_dim),
+                        device=device,
+                        dtype=dtype,
+                    ),
+                    "len": 0,
+                }
+            )
+
+        pointer_keys = self._precompute_pointer_keys(memory_tokens)
+
+        has_prompt_padding = not bool(prompt_mask.all())
+        step_attn_mask = None
+        if has_prompt_padding:
+            step_attn_mask = torch.zeros((batch_size, 1, 1, total_capacity), device=device, dtype=dtype)
+            step_attn_mask[:, :, :, :prompt_len] = torch.where(
+                prompt_mask[:, None, None, :],
+                torch.zeros((batch_size, 1, 1, prompt_len), device=device, dtype=dtype),
+                torch.full((batch_size, 1, 1, prompt_len), float("-inf"), device=device, dtype=dtype),
+            )
+
+        if prompt_len > 0:
+            prompt_token_type = torch.full_like(prompt_tokens["coarse_ids"], PROMPT_TOKEN_TYPE)
+            prompt_embeddings, prompt_coords = self._build_input_embeddings(
+                coarse_ids=prompt_tokens["coarse_ids"],
+                offset_bins=prompt_tokens["offset_bins"],
+                xyz=prompt_tokens["xyz"],
+                strip_coords=prompt_tokens["strip_coords"],
+                direction_id=direction_id,
+                token_type=prompt_token_type,
+                sequence_mask=prompt_mask,
+                geometry_valid_mask=prompt_tokens["valid_mask"],
+                memory_tokens=memory_tokens,
+            )
+            prompt_attn_mask = self._build_attention_mask(prompt_mask, dtype=prompt_embeddings.dtype)
+            prompt_rope = _batched_rope_from_coords(self.rope, prompt_coords)
+            x = prompt_embeddings
+            for idx, block in enumerate(self.blocks):
+                x = block(
+                    x,
+                    coords=prompt_coords,
+                    attn_mask=prompt_attn_mask,
+                    memory=None,
+                    memory_coords=None,
+                    self_rope_sin_cos=prompt_rope,
+                    self_kv_cache=self_kv[idx],
+                    cross_kv_cache=cross_kv[idx],
+                )
+                self_kv[idx]["len"] = prompt_len
+                x = x * prompt_mask.unsqueeze(-1).to(dtype=x.dtype)
+
+        return {
+            "self_kv": self_kv,
+            "cross_kv": cross_kv,
+            "pointer_keys": pointer_keys,
+            "memory_tokens": memory_tokens,
+            "step_attn_mask": step_attn_mask,
+            "seq_len": prompt_len,
+        }
+
+    @torch.no_grad()
+    def decode_step(
+        self,
+        *,
+        coarse_ids: Tensor,
+        offset_bins: Tensor,
+        xyz: Tensor,
+        strip_coords: Tensor,
+        direction_id: Tensor,
+        token_type: Tensor,
+        geometry_valid_mask: Tensor,
+        kv_cache: dict[str, Any],
+    ) -> dict[str, Tensor]:
+        """Run one incremental autoregressive decoder step using cached self/cross K/V."""
+        memory_tokens = kv_cache["memory_tokens"]
+        sequence_mask = torch.ones_like(coarse_ids, dtype=torch.bool)
+        step_embeddings, step_coords = self._build_input_embeddings(
+            coarse_ids=coarse_ids,
+            offset_bins=offset_bins,
+            xyz=xyz,
+            strip_coords=strip_coords,
+            direction_id=direction_id,
+            token_type=token_type,
+            sequence_mask=sequence_mask,
+            geometry_valid_mask=geometry_valid_mask,
+            memory_tokens=memory_tokens,
+        )
+        pos = int(kv_cache["seq_len"])
+        end = pos + int(step_embeddings.shape[1])
+        step_attn_mask = kv_cache["step_attn_mask"]
+        attn_mask = None if step_attn_mask is None else step_attn_mask[:, :, :, :end]
+        step_rope = _batched_rope_from_coords(self.rope, step_coords)
+
+        x = step_embeddings
+        for idx, block in enumerate(self.blocks):
+            x = block(
+                x,
+                coords=step_coords,
+                attn_mask=attn_mask,
+                memory=None,
+                memory_coords=None,
+                self_rope_sin_cos=step_rope,
+                self_kv_cache=kv_cache["self_kv"][idx],
+                cross_kv_cache=kv_cache["cross_kv"][idx],
+            )
+            kv_cache["self_kv"][idx]["len"] = end
+        kv_cache["seq_len"] = end
+
+        hidden = self.final_norm(x)
+        return self._decode_heads_from_hidden(
+            hidden,
+            memory_tokens=memory_tokens,
+            cached_pointer_keys=kv_cache["pointer_keys"],
+        )
 
     def forward(
         self,

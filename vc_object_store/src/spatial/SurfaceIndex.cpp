@@ -112,12 +112,15 @@ std::optional<SurfaceIndex::LookupResult> SurfaceIndex::locate(const PointQuery&
     double searchSq = initRadius * initRadius;
 
     std::optional<LookupResult> bestHit;
+    float bestDist = INFINITY;
     float bestDistSq = INFINITY;
+    float bestDistUpperSq = INFINITY;
     size_t bestSurface = 0;
+    size_t bestTileIndex = 0;
 
     cv::Vec3f low, high;
     auto updateBounds = [&](float radius) {
-        const float bound = radius + maxSlack;
+        const float bound = std::nextafter(radius, INFINITY) + maxSlack;
         for (int axis = 0; axis < 3; ++axis) {
             low[axis] = query.worldPoint[axis] - bound;
             high[axis] = query.worldPoint[axis] + bound;
@@ -151,22 +154,41 @@ std::optional<SurfaceIndex::LookupResult> SurfaceIndex::locate(const PointQuery&
                     const auto hit = t ? objects::detail::closestPointOnTriangle(query.worldPoint, b, e, d)
                                        : objects::detail::closestPointOnTriangle(query.worldPoint, a, b, d);
                     if (!std::isfinite(hit.distSq) || hit.distSq > tolSq) continue;
-                    if (hit.distSq > bestDistSq) continue;
-                    if (hit.distSq == bestDistSq && bestHit.has_value()) {
-                        // Preserve deterministic ordering matching locateAll() + min_element().
-                        if (tile.surface > bestSurface) continue;
-                        if (tile.surface == bestSurface &&
-                            (r > bestHit->cell[1] || (r == bestHit->cell[1] && c >= bestHit->cell[0]))) {
-                            continue;
+                    float dist = 0.f;
+                    if (bestHit.has_value()) {
+                        if (tile.surface == bestSurface) {
+                            // Within one surface, locateAll() minimizes distSq and breaks ties by
+                            // sorted tile index, then (r, c, t). Because each tile is visited once
+                            // in ascending (r, c, t), index >= bestTileIndex is always strictly later.
+                            if (hit.distSq > bestDistSq) continue;
+                            if (hit.distSq == bestDistSq && index >= bestTileIndex) continue;
+                            dist = std::sqrt(hit.distSq);
+                        } else if (tile.surface > bestSurface) {
+                            // Across surfaces, min_element compares float sqrt(distSq) and keeps the
+                            // smaller surface id on ties, so a higher surface must strictly reduce dist.
+                            if (hit.distSq >= bestDistSq) continue;
+                            dist = std::sqrt(hit.distSq);
+                            if (dist >= bestDist) continue;
+                        } else {
+                            // Smaller surface id wins if float sqrt(distSq) <= bestDist (even when
+                            // slightly larger distSq rounds to the same float distance).
+                            if (hit.distSq > bestDistUpperSq) continue;
+                            dist = std::sqrt(hit.distSq);
+                            if (dist > bestDist) continue;
                         }
+                    } else {
+                        dist = std::sqrt(hit.distSq);
                     }
-                    const float dist = std::sqrt(hit.distSq);
                     const float u = std::clamp(t ? hit.bary[0] + hit.bary[1] : hit.bary[1], 0.f, 1.f);
                     const float v = std::clamp(t ? hit.bary[1] + hit.bary[2] : hit.bary[2], 0.f, 1.f);
+                    bestDist = dist;
                     bestDistSq = hit.distSq;
+                    const float nextD = std::nextafter(dist, INFINITY);
+                    bestDistUpperSq = std::nextafter(nextD * nextD, INFINITY);
                     bestSurface = tile.surface;
+                    bestTileIndex = index;
                     bestHit = LookupResult{surface, {c + u, r + v}, dist, {c, r}};
-                    const double tighter = double(dist) + double(maxSlack);
+                    const double tighter = double(nextD) + double(maxSlack);
                     const double tighterSq = tighter * tighter;
                     if (tighterSq < searchSq) searchSq = tighterSq;
                     updateBounds(dist);

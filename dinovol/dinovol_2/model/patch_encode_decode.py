@@ -55,17 +55,16 @@ class LayerNormNd(nn.Module):
         self.eps = eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if (x.ndim == 5 and x.is_contiguous(memory_format=torch.channels_last_3d)) or (
-            x.ndim == 4 and x.is_contiguous(memory_format=torch.channels_last)
+        if (
+            (x.ndim == 5 and x.is_contiguous(memory_format=torch.channels_last_3d))
+            or (x.ndim == 4 and x.is_contiguous(memory_format=torch.channels_last))
+        ) and (
+            torch.is_autocast_enabled(x.device.type)
+            or (self.weight.dtype == x.dtype and self.bias.dtype == x.dtype)
         ):
             # Zero-copy contiguous view into fused LayerNorm while preserving channels_last(_3d) layout.
             x_cl = x.movedim(1, -1)
-            if torch.is_autocast_enabled(x.device.type):
-                weight, bias = self.weight, self.bias
-            else:
-                weight = self.weight if self.weight.dtype == x_cl.dtype else self.weight.to(x_cl.dtype)
-                bias = self.bias if self.bias.dtype == x_cl.dtype else self.bias.to(x_cl.dtype)
-            return F.layer_norm(x_cl, (x.shape[1],), weight, bias, self.eps).movedim(-1, 1)
+            return F.layer_norm(x_cl, (x.shape[1],), self.weight, self.bias, self.eps).movedim(-1, 1)
         u = x.mean(1, keepdim=True)
         s = (x - u).pow(2).mean(1, keepdim=True)
         x = (x - u) / torch.sqrt(s + self.eps)

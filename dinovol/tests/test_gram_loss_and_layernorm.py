@@ -157,6 +157,24 @@ class FusedLayerNormNdTests(unittest.TestCase):
         self.assertTrue(y.is_contiguous(memory_format=torch.channels_last_3d))
         self.assertTrue(torch.isfinite(y).all())
 
+    def test_channels_last_3d_mixed_dtype_outside_autocast_preserves_reference_dtype(self) -> None:
+        torch.manual_seed(1447)
+        ln = LayerNormNd(32)  # default float32 affine params
+        x = (1.0 + 0.04 * torch.randn(1, 32, 8, 8, 8)).to(
+            dtype=torch.bfloat16, memory_format=torch.channels_last_3d
+        )
+        y = ln(x)
+        y_ref = _reference_layer_norm_nd(x, ln.weight, ln.bias, eps=ln.eps)
+        self.assertEqual(y.dtype, torch.float32)
+        self.assertEqual(y.dtype, y_ref.dtype)
+        torch.testing.assert_close(y, y_ref, rtol=0.0, atol=0.0)
+
+        # Matched bfloat16 params still take the fused channels_last_3d path.
+        ln_bf16 = LayerNormNd(32).to(torch.bfloat16)
+        y_bf16 = ln_bf16(x)
+        self.assertEqual(y_bf16.dtype, torch.bfloat16)
+        self.assertTrue(y_bf16.is_contiguous(memory_format=torch.channels_last_3d))
+
 
 if __name__ == "__main__":
     unittest.main()

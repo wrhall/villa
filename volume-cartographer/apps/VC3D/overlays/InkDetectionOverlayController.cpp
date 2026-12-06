@@ -11,6 +11,7 @@
 #include "vc/core/util/QuadSurface.hpp"
 
 #include "vc/core/util/ImageMat.hpp"
+#include <QGuiApplication>
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
@@ -220,6 +221,7 @@ void InkDetectionOverlayController::setColormapId(const std::string& id)
     if (_selectedImage.singleChannel && !_selectedImage.scalar.empty()) {
         _selectedImage.baseImage = renderSingleChannelImage(_selectedImage.scalar, _colormapId);
         _selectedImage.image = applyImageFlips(_selectedImage.baseImage);
+        _selectedImage.pixmap = QPixmap();
     }
     refreshAll();
 }
@@ -232,6 +234,7 @@ void InkDetectionOverlayController::setHorizontalFlip(bool enabled)
     _horizontalFlip = enabled;
     if (!_selectedImage.baseImage.isNull()) {
         _selectedImage.image = applyImageFlips(_selectedImage.baseImage);
+        _selectedImage.pixmap = QPixmap();
     }
     emit flipChanged(_horizontalFlip, _verticalFlip);
     refreshAll();
@@ -245,6 +248,7 @@ void InkDetectionOverlayController::setVerticalFlip(bool enabled)
     _verticalFlip = enabled;
     if (!_selectedImage.baseImage.isNull()) {
         _selectedImage.image = applyImageFlips(_selectedImage.baseImage);
+        _selectedImage.pixmap = QPixmap();
     }
     emit flipChanged(_horizontalFlip, _verticalFlip);
     refreshAll();
@@ -302,7 +306,11 @@ void InkDetectionOverlayController::collectPrimitives(
     const qreal imageScaleY = gridScaleY *
         (static_cast<qreal>(points->rows) / static_cast<qreal>(_selectedImage.image.height()));
 
+    if (_selectedImage.pixmap.isNull() && QGuiApplication::instance() != nullptr) {
+        _selectedImage.pixmap = QPixmap::fromImage(_selectedImage.image);
+    }
     builder.addImage(_selectedImage.image,
+                     _selectedImage.pixmap,
                      grid00,
                      imageScaleX,
                      imageScaleY,

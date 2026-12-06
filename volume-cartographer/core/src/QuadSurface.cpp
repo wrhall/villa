@@ -597,6 +597,7 @@ void QuadSurface::unloadCaches()
         std::lock_guard<std::mutex> cacheLock(_cacheMutex);
         _validMaskCache = cv::Mat_<uint8_t>();
     }
+    dropPointSurface();
     // Release loaded channel pixel data but keep the keys so channel(name)
     // still knows which channels exist on disk and can lazy-reload them.
     for (auto& [_, mat] : _channels) {

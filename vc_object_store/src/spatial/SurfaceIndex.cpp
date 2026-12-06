@@ -96,10 +96,106 @@ std::vector<SurfaceIndex::LookupResult> SurfaceIndex::locateAll(const PointQuery
 
 std::optional<SurfaceIndex::LookupResult> SurfaceIndex::locate(const PointQuery& query) const
 {
-    auto hits = locateAll(query);
-    if (hits.empty()) return {};
-    return *std::min_element(hits.begin(), hits.end(), [](const auto& a, const auto& b) {
-        return a.distance < b.distance;
+    if (!(query.tolerance >= 0) || !std::isfinite(query.tolerance)) return {};
+    std::array<double, 3> point;
+    float maxSlack = 0.f;
+    for (int axis = 0; axis < 3; ++axis) {
+        if (!std::isfinite(query.worldPoint[axis])) return {};
+        point[axis] = double(query.worldPoint[axis]);
+        const float slack = 8 * std::numeric_limits<float>::epsilon() *
+                            (std::abs(query.worldPoint[axis]) + query.tolerance + 1.f);
+        if (slack > maxSlack) maxSlack = slack;
+    }
+
+    const float tolSq = query.tolerance * query.tolerance;
+    const double initRadius = double(query.tolerance) + double(maxSlack);
+    double searchSq = initRadius * initRadius;
+
+    std::optional<LookupResult> bestHit;
+    float bestDist = INFINITY;
+    float bestDistSq = INFINITY;
+    float bestDistUpperSq = INFINITY;
+    size_t bestSurface = 0;
+    size_t bestTileIndex = 0;
+
+    cv::Vec3f low, high;
+    auto updateBounds = [&](float radius) {
+        const float bound = std::nextafter(radius, INFINITY) + maxSlack;
+        for (int axis = 0; axis < 3; ++axis) {
+            low[axis] = query.worldPoint[axis] - bound;
+            high[axis] = query.worldPoint[axis] + bound;
+        }
+    };
+    updateBounds(query.tolerance);
+
+    bounds_.nearest(point, searchSq, [&](size_t index) {
+        const auto& tile = tiles_[index];
+        const auto& surface = surfaces_[tile.surface];
+        if (query.surfaces.only && query.surfaces.only != surface.get()) return;
+        if (query.surfaces.excludeRaw && query.surfaces.excludeRaw->contains(surface.get())) return;
+        if (query.surfaces.includeRaw && !query.surfaces.includeRaw->contains(surface.get())) return;
+        const auto& points = surface->rawPoints();
+        for (int r = tile.row; r < std::min(tile.row + 8, points.rows - 1); ++r) {
+            for (int c = tile.col; c < std::min(tile.col + 8, points.cols - 1); ++c) {
+                const auto a = points(r, c), b = points(r, c + 1);
+                const auto d = points(r + 1, c), e = points(r + 1, c + 1);
+                bool outside = false;
+                for (int axis = 0; axis < 3; ++axis) {
+                    outside |= (a[axis] < low[axis] && b[axis] < low[axis] &&
+                                d[axis] < low[axis] && e[axis] < low[axis]) ||
+                               (a[axis] > high[axis] && b[axis] > high[axis] &&
+                                d[axis] > high[axis] && e[axis] > high[axis]);
+                }
+                if (outside || !surface->valid(r, c) || !surface->valid(r, c + 1) ||
+                    !surface->valid(r + 1, c) || !surface->valid(r + 1, c + 1)) {
+                    continue;
+                }
+                for (int t = 0; t < 2; ++t) {
+                    const auto hit = t ? objects::detail::closestPointOnTriangle(query.worldPoint, b, e, d)
+                                       : objects::detail::closestPointOnTriangle(query.worldPoint, a, b, d);
+                    if (!std::isfinite(hit.distSq) || hit.distSq > tolSq) continue;
+                    float dist = 0.f;
+                    if (bestHit.has_value()) {
+                        if (tile.surface == bestSurface) {
+                            // Within one surface, locateAll() minimizes distSq and breaks ties by
+                            // sorted tile index, then (r, c, t). Because each tile is visited once
+                            // in ascending (r, c, t), index >= bestTileIndex is always strictly later.
+                            if (hit.distSq > bestDistSq) continue;
+                            if (hit.distSq == bestDistSq && index >= bestTileIndex) continue;
+                            dist = std::sqrt(hit.distSq);
+                        } else if (tile.surface > bestSurface) {
+                            // Across surfaces, min_element compares float sqrt(distSq) and keeps the
+                            // smaller surface id on ties, so a higher surface must strictly reduce dist.
+                            if (hit.distSq >= bestDistSq) continue;
+                            dist = std::sqrt(hit.distSq);
+                            if (dist >= bestDist) continue;
+                        } else {
+                            // Smaller surface id wins if float sqrt(distSq) <= bestDist (even when
+                            // slightly larger distSq rounds to the same float distance).
+                            if (hit.distSq > bestDistUpperSq) continue;
+                            dist = std::sqrt(hit.distSq);
+                            if (dist > bestDist) continue;
+                        }
+                    } else {
+                        dist = std::sqrt(hit.distSq);
+                    }
+                    const float u = std::clamp(t ? hit.bary[0] + hit.bary[1] : hit.bary[1], 0.f, 1.f);
+                    const float v = std::clamp(t ? hit.bary[1] + hit.bary[2] : hit.bary[2], 0.f, 1.f);
+                    bestDist = dist;
+                    bestDistSq = hit.distSq;
+                    const float nextD = std::nextafter(dist, INFINITY);
+                    bestDistUpperSq = std::nextafter(nextD * nextD, INFINITY);
+                    bestSurface = tile.surface;
+                    bestTileIndex = index;
+                    bestHit = LookupResult{surface, {c + u, r + v}, dist, {c, r}};
+                    const double tighter = double(nextD) + double(maxSlack);
+                    const double tighterSq = tighter * tighter;
+                    if (tighterSq < searchSq) searchSq = tighterSq;
+                    updateBounds(dist);
+                }
+            }
+        }
     });
+    return bestHit;
 }
 } // namespace vc::object_links

@@ -6,6 +6,7 @@ from typing import Literal, Optional, Tuple, List, Union, Type
 import numpy as np
 import torch
 from torch import nn
+import torch.nn.functional as F
 from torch.nn.modules.conv import _ConvNd, _ConvTransposeNd
 from torch.nn.modules.dropout import _DropoutNd
 
@@ -54,6 +55,16 @@ class LayerNormNd(nn.Module):
         self.eps = eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            (x.ndim == 5 and x.is_contiguous(memory_format=torch.channels_last_3d))
+            or (x.ndim == 4 and x.is_contiguous(memory_format=torch.channels_last))
+        ) and (
+            torch.is_autocast_enabled(x.device.type)
+            or (self.weight.dtype == x.dtype and self.bias.dtype == x.dtype)
+        ):
+            # Zero-copy contiguous view into fused LayerNorm while preserving channels_last(_3d) layout.
+            x_cl = x.movedim(1, -1)
+            return F.layer_norm(x_cl, (x.shape[1],), self.weight, self.bias, self.eps).movedim(-1, 1)
         u = x.mean(1, keepdim=True)
         s = (x - u).pow(2).mean(1, keepdim=True)
         x = (x - u) / torch.sqrt(s + self.eps)

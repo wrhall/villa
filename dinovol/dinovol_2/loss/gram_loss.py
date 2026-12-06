@@ -61,6 +61,29 @@ class GramLoss(nn.Module):
             elif student.ndim != 2:
                 raise ValueError("non-img-level Gram loss expects (N, D) or (B, N, D) features.")
 
+        if not self.remove_neg and not self.remove_only_teacher_neg and student.shape[-2] > student.shape[-1]:
+            # Exact dual-Gram trace identity in terms of delta = student - teacher:
+            #   S S^T - T T^T = T delta^T + delta T^T + delta delta^T
+            #   ||S S^T - T T^T||_F^2 = 2 tr(A_td^2) + 2 tr(A_tt A_dd) + 4 tr(A_td A_dd) + tr(A_dd^2)
+            # where A_tt = T^T T, A_td = T^T delta, A_dd = delta^T delta are (*, K, K) instead of (*, M, M).
+            # Expanding around delta avoids O(1) - O(1) catastrophic cancellation when S ~= T (even under TF32)
+            # while cutting VRAM by (M / K)^2 (e.g. 72.8x at 4096/480, 277.8x at 8000/480) and FLOPs by ~M / K.
+            delta = student - teacher
+            teacher_t = teacher.transpose(-1, -2)
+            delta_t = delta.transpose(-1, -2)
+            att = torch.matmul(teacher_t, teacher)
+            atd = torch.matmul(teacher_t, delta)
+            add = torch.matmul(delta_t, delta)
+            accum_dtype = torch.float32 if student.device.type == "mps" else torch.float64
+            sq_err = (
+                2.0 * (atd * atd.transpose(-1, -2)).sum(dtype=accum_dtype)
+                + 2.0 * (att * add).sum(dtype=accum_dtype)
+                + 4.0 * (atd * add).sum(dtype=accum_dtype)
+                + (add * add).sum(dtype=accum_dtype)
+            )
+            num_entries = int(student[..., 0, 0].numel()) * int(student.shape[-2]) * int(student.shape[-2])
+            return (sq_err / float(num_entries)).clamp_min(0.0).to(student.dtype)
+
         teacher_sim = torch.matmul(teacher, teacher.transpose(-1, -2))
         student_sim = torch.matmul(student, student.transpose(-1, -2))
 

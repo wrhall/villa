@@ -120,8 +120,8 @@ def _accumulate_tta_views(
     simultaneously (cutting peak output-buffer memory by 12x for 3D mirroring).
     """
     n_views = len(transforms)
-    inv_n = 1.0 / n_views
     acc = None
+    out_dtype = None
 
     for fwd_fn, inv_fn in transforms:
         x = inputs if fwd_fn is None else fwd_fn(inputs)
@@ -131,25 +131,24 @@ def _accumulate_tta_views(
             out = inv_fn(out)
 
         if acc is None:
-            if out.dtype == torch.float16:
-                acc = out.mul(inv_n)
+            out_dtype = out.dtype
+            # Accumulate half/bfloat16 views in float32 (matching torch.mean's internal
+            # reduction precision and avoiding fp16 sum overflow), then cast back once.
+            if out_dtype in (torch.float16, torch.bfloat16):
+                acc = out.to(dtype=torch.float32)
             else:
                 acc = out.clone()
         elif torch.is_grad_enabled() and (acc.requires_grad or out.requires_grad):
-            acc = acc + (out * inv_n if acc.dtype == torch.float16 else out)
+            acc = acc + (out.to(dtype=torch.float32) if acc.dtype != out.dtype else out)
         else:
-            if acc.dtype == torch.float16:
-                acc.add_(out, alpha=inv_n)
-            else:
-                acc.add_(out)
+            acc.add_(out)
         del out
 
-    if acc.dtype != torch.float16:
-        if torch.is_grad_enabled() and acc.requires_grad:
-            acc = acc / n_views
-        else:
-            acc.div_(n_views)
-    return acc
+    if torch.is_grad_enabled() and acc.requires_grad:
+        acc = acc / n_views
+    else:
+        acc.div_(n_views)
+    return acc.to(dtype=out_dtype) if acc.dtype != out_dtype else acc
 
 
 def infer_with_tta_sequential(model,

@@ -50,8 +50,9 @@ class SequentialTTATests(unittest.TestCase):
                         with torch.inference_mode():
                             actual = tta.infer_with_tta_sequential(model, inputs, tta_type)
                             expected = _reference_sequential(model, inputs, tta_type)
-                        atol = 1e-6 if dtype == torch.float32 else 2e-2
-                        rtol = 1e-5 if dtype == torch.float32 else 2e-2
+                        atol = 1e-6 if dtype == torch.float32 else 0.0
+                        rtol = 1e-5 if dtype == torch.float32 else 0.0
+                        self.assertEqual(actual.dtype, expected.dtype)
                         torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
 
     def test_sequential_tta_matches_batched_mirroring_3d_and_2d(self) -> None:
